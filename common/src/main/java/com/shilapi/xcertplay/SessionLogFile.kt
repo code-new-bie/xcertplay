@@ -5,6 +5,8 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -124,9 +126,10 @@ internal class SessionLogFile(val file: File, private val maxBytes: Int = 30 * 1
                     input.copyTo(dest, buffer.size)
                 }
             }
-            if (temp.length() != headBytes + marker.size + tailBytes - dropped || !temp.renameTo(file)) {
+            if (temp.length() != headBytes + marker.size + tailBytes - dropped) {
                 throw IOException("Log rotation failed")
             }
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             repeat(count) { tailSizes.removeFirst() }
             tailBytes -= dropped
             bytesWritten = headBytes + marker.size + tailBytes
