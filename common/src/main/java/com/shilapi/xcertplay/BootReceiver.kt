@@ -30,8 +30,7 @@ class BootReceiver : BroadcastReceiver() {
             val quickBoot = intent.getBooleanExtra(EXTRA_FROM_QUICKBOOT, false)
             if (CarPlayHostLaunch.hostRunning) {
                 BootRestoreLog(app).append(
-                    "${bootLabel(quickBoot)}: CarPlay restrictions left by the last run; CarPlay already " +
-                        "running, which restores them unless CarPlay connects",
+                    "${bootLabel(quickBoot)}: CarPlay already running; ${CarPlayHostLaunch.restrictions(app)}",
                 )
             } else {
                 handleLeftover(app, autoStart, quickBoot)

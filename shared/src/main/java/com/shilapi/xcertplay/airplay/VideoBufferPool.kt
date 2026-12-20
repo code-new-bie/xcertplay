@@ -56,6 +56,7 @@ class VideoAccessUnit internal constructor(
     val size: Int,
 ) : Closeable {
     init { require(size in 0..lease.bytes.size) }
+    internal var receivedNs = 0L // Full body read, before decrypt and Annex B conversion.
     val bytes: ByteArray get() = lease.bytes
     override fun close() = lease.close()
 }

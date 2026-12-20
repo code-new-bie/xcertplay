@@ -101,6 +101,7 @@ class ScreenStream(private val key: ByteArray) : Closeable {
     private fun onMessage(header: ByteArray, body: VideoBufferPool.Lease) {
         when (header[OPCODE_OFFSET].toInt() and 0xff) {
             OP_VIDEO_FRAME -> {
+                val receivedNs = System.nanoTime()
                 val plain = buffers.acquire(body.length)
                 val accessUnit = try {
                     val length = if (body.length >= ScreenCodec.TAG_SIZE) {
@@ -122,6 +123,7 @@ class ScreenStream(private val key: ByteArray) : Closeable {
                     plain.close()
                     throw error
                 }
+                accessUnit.receivedNs = receivedNs
                 listener.onFrame(accessUnit)
             }
             OP_VIDEO_CONFIG -> {

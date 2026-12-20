@@ -64,11 +64,21 @@ class BootLaunchTest {
     @Test
     fun powerOnLeavesTheLeftoverToARunningCarPlayScreen() {
         leaveCallsOff()
-        CarPlayHostLaunch.hostCreated()
+        CarPlayHostLaunch.hostCreated(app)
         BootReceiver().onReceive(app, powerOn())
+        assertTrue(bootLog().contains("Bluetooth=present-at-host-start"))
         assertTrue("Not restored behind the running session", handoffPrefs().contains("saved_priority_calls"))
         assertTrue(bootLog().contains("CarPlay already running"))
         assertNull(shadowOf(app).nextStartedActivity)
+    }
+
+    @Test
+    fun lateBootDoesNotAttributeCurrentRestrictionsToThePreviousRun() {
+        CarPlayHostLaunch.hostCreated(app)
+        leaveCallsOff()
+        BootReceiver().onReceive(app, powerOn())
+        assertTrue(bootLog().contains("Bluetooth=after-host-start"))
+        assertFalse(bootLog().contains("left by the last run"))
     }
 
     @Test

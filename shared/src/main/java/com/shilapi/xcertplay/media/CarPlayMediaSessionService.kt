@@ -30,6 +30,8 @@ internal class CarPlayArtwork(
 
 /** Process-local seam between the iAP2 owner and the lifecycle-owned Media3 service. */
 internal object CarPlayMediaSessionBridge {
+    @Volatile private var report: (String) -> Unit = {}
+    fun note(message: String) { runCatching { report(message) } }
     private var owner: Any? = null
     private var commandSink: ((Iap2MediaRemoteCommand) -> Boolean)? = null
     private var snapshot = CarPlayMediaSnapshot()
@@ -39,10 +41,12 @@ internal object CarPlayMediaSessionBridge {
     fun attach(
         context: Context,
         owner: Any,
+        diagnostic: (String) -> Unit = {},
         commandSink: (Iap2MediaRemoteCommand) -> Boolean,
     ) {
         val update = synchronized(this) {
             this.owner = owner
+            report = diagnostic
             this.commandSink = commandSink
             snapshot = CarPlayMediaSnapshot()
             cachedArtwork = null
@@ -58,6 +62,7 @@ internal object CarPlayMediaSessionBridge {
         val update = synchronized(this) {
             if (this.owner !== owner) return
             this.owner = null
+            report = {}
             commandSink = null
             snapshot = CarPlayMediaSnapshot()
             cachedArtwork = null
@@ -129,6 +134,22 @@ class CarPlayMediaSessionService : MediaSessionService() {
     private lateinit var player: CarPlayRemotePlayer
     private lateinit var session: MediaSession
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var destroyed = false
+    private var previous = CarPlayMediaSnapshot()
+    private var lastChangeMs = -1L
+    private var nextProbeMs = 0L
+    private val probe = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - nextProbeMs >= 100) {
+                val age = if (lastChangeMs < 0) -1 else now - lastChangeMs
+                CarPlayMediaSessionBridge.note("Media main delayMs=${now - nextProbeMs} metadataAgeMs=$age controllers=${session.connectedControllers.size}")
+            }
+            nextProbeMs = now + 100
+            mainHandler.postAtTime(this, nextProbeMs)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -136,14 +157,32 @@ class CarPlayMediaSessionService : MediaSessionService() {
         session = MediaSession.Builder(this, player).build()
         addSession(session)
         setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS)
+        nextProbeMs = android.os.SystemClock.uptimeMillis() + 100
+        mainHandler.postAtTime(probe, nextProbeMs)
         CarPlayMediaSessionBridge.observe { snapshot ->
-            mainHandler.post { player.update(snapshot) }
+            val posted = android.os.SystemClock.uptimeMillis()
+            mainHandler.post {
+                if (destroyed) return@post
+                val start = android.os.SystemClock.uptimeMillis()
+                val title = previous.nowPlaying?.title != snapshot.nowPlaying?.title
+                val artwork = previous.artwork !== snapshot.artwork
+                previous = snapshot
+                if (title || artwork) lastChangeMs = start
+                player.update(snapshot)
+                val duration = android.os.SystemClock.uptimeMillis() - start
+                if (title || artwork || duration >= 100 || start - posted >= 100) {
+                    CarPlayMediaSessionBridge.note("Media update titleChanged=$title artworkChanged=$artwork " +
+                        "queueMs=${start - posted} updateMs=$duration controllers=${session.connectedControllers.size}")
+                }
+            }
         }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession = session
 
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         CarPlayMediaSessionBridge.observe(null)
         player.release()
         session.release()

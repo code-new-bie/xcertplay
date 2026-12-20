@@ -172,6 +172,7 @@ class CarPlayController(
     private val clearPairRecord: () -> Unit = {},
     private val locationProvider: Iap2LocationProvider? = null,
     private val vehicleStatusProvider: VehicleStatusProvider? = null,
+    private val autoLaunchMs: Long? = null,
 ) : Closeable {
     init {
         require(!config.locationReportingEnabled || locationProvider != null) {
@@ -192,7 +193,7 @@ class CarPlayController(
     private val wirelessLocationRequest = Iap2LocationRequest()
     // A service fetched from an Activity holds it; the controller outlives the Activity (upstream 3e07bca).
     private val usbManager = appContext.getSystemService(UsbManager::class.java)
-    private val bluetoothAdapter =
+    private fun currentBluetoothAdapter() =
         appContext.getSystemService(BluetoothManager::class.java)?.adapter
     private val iphoneHost = IphoneUsbHost(
         appContext,
@@ -440,7 +441,7 @@ class CarPlayController(
             if (closed) return
         }
         // While the car's video player is open the steering-wheel keys drive it instead of the iPhone.
-        CarPlayMediaSessionBridge.attach(appContext, this) { command ->
+        CarPlayMediaSessionBridge.attach(appContext, this, diagnostic = ::debugLog) { command ->
             if (videoListener?.onMediaKey(command) == true) {
                 debugLog("Media key $command -> car video player")
                 true
@@ -1100,7 +1101,7 @@ class CarPlayController(
             // Wireless CarPlay starts over Bluetooth. Find a radio that is off before creating a
             // hotspot or Wi-Fi Direct group that every retry would only tear down again (DiPlay #679).
             // The check after the hotspot stays: the radio can be switched off meanwhile.
-            val adapter = bluetoothAdapter
+            val adapter = readyBluetoothAdapter(generation)
                 ?: throw IOException("Bluetooth adapter is unavailable")
             if (!adapter.isEnabled) throw IOException("Bluetooth is not enabled")
             onStatus(CarPlayStatus.WaitingForPairedIphone)
@@ -1214,6 +1215,22 @@ class CarPlayController(
 
     /** A newer bring-up or a close replaced this one; it only tears down. */
     private class StaleWirelessRunException : IOException("Wireless bring-up was superseded")
+
+    // DiPlay 2f257103, with a short OFF grace only around a BYD automatic launch.
+    private fun readyBluetoothAdapter(generation: Int): BluetoothAdapter? {
+        var radio: BluetoothAdapter? = null
+        awaitBluetoothReady(
+            autoLaunchMs?.let { SystemClock.elapsedRealtime() - it in 0L..5_000L } == true,
+            read = {
+                if (isStaleWirelessRun(generation)) throw StaleWirelessRunException()
+                radio = currentBluetoothAdapter()
+                radio?.state
+            },
+            now = SystemClock::elapsedRealtime, sleep = { Thread.sleep(it) }, log = ::debugLog,
+        )
+        if (isStaleWirelessRun(generation)) throw StaleWirelessRunException()
+        return radio
+    }
 
     private fun effectiveHotspotMode(): WirelessHotspotMode =
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&

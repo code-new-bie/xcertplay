@@ -404,6 +404,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private val retryStartAfterCameraWait = Runnable { maybeStartCarPlay() }
     private val bydHeadUnit by lazy { BydSettingsAvailability.available(this) }
     private val cameraLog: (String) -> Unit = { appendLog(it) }
+    private val powerLog: (String) -> Unit = { BootRestoreLog(applicationContext).append(it) }
     private val videoLog: (String) -> Unit = { appendLog(it) }
     private val cameraChanged: (Boolean) -> Unit = { shown -> if (!shown) runOnUiThread { recordNormalWindow() } }
     private val vehiclePoweredOff: () -> Unit = { runOnUiThread { exitForVehiclePowerOff() } }
@@ -576,7 +577,10 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        CarPlayHostLaunch.hostCreated()
+        CarPlayHostLaunch.hostCreated(applicationContext)
+        if (savedInstanceState == null && CarPlayHostLaunch.source(intent) in
+            listOf(CarPlayHostLaunch.SOURCE_BOOT, CarPlayHostLaunch.SOURCE_USB)
+        ) autoLaunchMs = android.os.SystemClock.elapsedRealtime()
         latestStage = getString(R.string.stage_preparing)
         initializeSessionLog()
         WifiScanPause.onStateChanged = scanPauseChanged
@@ -629,6 +633,8 @@ class CarPlayHostActivity : ComponentActivity() {
         if (bydHeadUnit) {
             // Started before CarPlay so a session that begins in reverse can be sized correctly.
             BydCameraMonitor.log = cameraLog
+            BydCameraMonitor.powerLog = powerLog
+            powerLog("Host start: ${CarPlayHostLaunch.restrictions(applicationContext)}")
             CarPlayVideo.log = videoLog
             BydCameraMonitor.onChanged = cameraChanged
             BydCameraMonitor.onPowerOff = vehiclePoweredOff
@@ -877,6 +883,7 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.removeCallbacks(updateCheck)
         // The reader keeps running for the next screen; it must not call back into this one.
         if (BydCameraMonitor.log === cameraLog) BydCameraMonitor.log = {}
+        if (BydCameraMonitor.powerLog === powerLog) BydCameraMonitor.powerLog = {}
         if (CarPlayVideo.log === videoLog) CarPlayVideo.log = {}
         if (BydCameraMonitor.onChanged === cameraChanged) BydCameraMonitor.onChanged = {}
         if (BydCameraMonitor.onPowerOff === vehiclePoweredOff) BydCameraMonitor.onPowerOff = {}
@@ -4590,7 +4597,9 @@ class CarPlayHostActivity : ComponentActivity() {
             clearPairRecord = { AirPlayPersistence.clearLockdownRecord(this) },
             locationProvider = locationProvider,
             vehicleStatusProvider = vehicleStatusProvider,
+            autoLaunchMs = if (bydHeadUnit) autoLaunchMs else null,
         )
+        autoLaunchMs = null
         controller = next
         // Before start(): the controller reads the gear for it from the start.
         if (airPlayConfig.videoInCar) CarPlayVideo.attach(this, next)
@@ -5192,10 +5201,14 @@ class CarPlayHostActivity : ComponentActivity() {
         BootRestoreLog(applicationContext).append(message)
         val app = applicationContext
         thread(name = "xcertplay-power-off-bluetooth") {
-            runCatching { BluetoothHandoff.shared(app).releaseNowBlocking(EXIT_RESTORE_TIMEOUT_MILLIS, REASON_VEHICLE_OFF) }
+            powerLog("Power off: Bluetooth restore started")
+            val restored = runCatching { BluetoothHandoff.shared(app).releaseNowBlocking(EXIT_RESTORE_TIMEOUT_MILLIS, REASON_VEHICLE_OFF) }
+            powerLog("Power off: Bluetooth restore result=${restored.getOrNull()}")
         }
         thread(name = "xcertplay-power-off-wifi") {
-            runCatching { WifiScanPause.shared(app).resumeNowBlocking(EXIT_RESTORE_TIMEOUT_MILLIS) }
+            powerLog("Power off: Wi-Fi restore started")
+            val restored = runCatching { WifiScanPause.shared(app).resumeNowBlocking(EXIT_RESTORE_TIMEOUT_MILLIS) }
+            powerLog("Power off: Wi-Fi restore result=${restored.getOrNull()}")
         }
         exitApplication(REASON_VEHICLE_OFF)
     }
@@ -5282,6 +5295,8 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         }
     }
+
+    private var autoLaunchMs: Long? = null
 
     private fun attachSurface(surface: Surface) {
         sink?.setSurface(SCREEN_TYPE_MAIN, surface)

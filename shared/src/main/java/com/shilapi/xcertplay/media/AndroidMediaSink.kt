@@ -131,10 +131,15 @@ class AndroidMediaSink(
         val arrivalMs = arrivalUs / 1_000L
         // A static screen, the call screen included, refreshes about once a second; only a pause in
         // a moving picture counts as a stall.
+        val decoder = videoDecoder(type)
         videoGaps.computeIfAbsent(type) { ArrivalGapDetector.video() }
             .onArrival(arrivalMs)
-            ?.let { reportStall("video type=$type", it) }
-        videoDecoder(type).submit(accessUnit, arrivalUs)
+            ?.let {
+                reportStall("video type=$type", it)
+                report("Video stages type=$type ${decoder.stages(arrivalMs, accessUnit.receivedNs)}")
+            }
+        decoder.lastReadNs = accessUnit.receivedNs
+        decoder.submit(accessUnit, arrivalUs)
     }
 
     override fun onScreenStreamActive(type: Int, active: Boolean) {
@@ -332,6 +337,18 @@ private class VideoDecoder(
     private var needsKeyFrame = false
     private var lastKeyFrameRequestNs = 0L
     @Volatile private var requestedSurface: Surface? = surface
+    var lastReadNs = 0L
+    @Volatile private var lastInputNs = 0L
+    @Volatile private var lastOutputNs = 0L
+    @Volatile private var lastRenderRequestNs = 0L
+
+    fun stages(nowMs: Long, readNs: Long): String {
+        fun age(ns: Long) = if (ns == 0L) -1L else nowMs - ns / 1_000_000L
+        val gap = if (lastReadNs == 0L || readNs == 0L) -1L else (readNs - lastReadNs) / 1_000_000L
+        return "readGapMs=$gap decryptAndConvertMs=${age(readNs)} inputAgeMs=${age(lastInputNs)} " +
+            "outputAgeMs=${age(lastOutputNs)} renderRequestAgeMs=${age(lastRenderRequestNs)} " +
+            "surfaceValid=${requestedSurface?.isValid == true}"
+    }
     private var outputSurface: Surface? = surface
     private var heldFrame: VideoJob.Frame? = null
     private var lastConfig: VideoJob.Config? = null
@@ -491,6 +508,7 @@ private class VideoDecoder(
                 check(size <= input.remaining()) { "Video access unit exceeds decoder input capacity" }
                 input.put(bytes, 0, size)
                 next.queueInputBuffer(index, 0, size, presentationTimeUs, 0)
+                lastInputNs = System.nanoTime()
                 inputCount++
                 return true
             }
@@ -604,6 +622,8 @@ private class VideoDecoder(
                     outputCount++
                     maxOutputAgeUs = maxOf(maxOutputAgeUs, System.nanoTime() / 1000 - info.presentationTimeUs)
                     codec.releaseOutputBuffer(index, render)
+                    lastOutputNs = System.nanoTime()
+                    if (render) lastRenderRequestNs = lastOutputNs
                     if (render) {
                         // feed() assigns the System.nanoTime-based arrival as input PTS. This
                         // measurement assumes MediaCodec preserves that PTS in BufferInfo.
@@ -729,6 +749,9 @@ private class AudioRenderer(
     private var prebufferBytes = 0
     private var lastUnderrunCheckNs = 0L
     private var reportedUnderruns = 0
+    private var playbackBaseline: Int? = null
+    private var drainBaseline: Int? = null
+    private var drainEnd: Int? = null
     private var startThresholdBytes = 0
     private var fadeApplied = false
     private var firstAacPayloadLogged = false
@@ -845,10 +868,12 @@ private class AudioRenderer(
         val written = totalBytesWritten / trackBytesPerFrame
         if (!playbackStarted) {
             if (written == 0L) return
+            playbackBaseline = runCatching { track.underrunCount }.getOrNull()
             track.play() // A prompt shorter than the start-up buffer still plays.
             playbackStarted = true
         }
         val startNs = System.nanoTime()
+        drainBaseline = runCatching { track.underrunCount }.getOrNull()
         val pendingMs = framesToMs(written - playbackHeadFrames(track))
         var complete = false
         try {
@@ -864,6 +889,7 @@ private class AudioRenderer(
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+        drainEnd = runCatching { track.underrunCount }.getOrNull()
         if (drainReported.compareAndSet(false, true)) {
             report("Audio stream drained type=${format.payloadType} audioType=${format.audioType} " +
                 "pendingMs=$pendingMs drainMs=${(System.nanoTime() - startNs) / NANOS_PER_MILLI} " +
@@ -895,8 +921,13 @@ private class AudioRenderer(
         } else {
             ""
         }
+        val phases = if (final && format.payloadType == 101) {
+            fun delta(a: Int?, b: Int?) = if (a == null || b == null || b < a) "unknown" else (b - a).toString()
+            " playingUnderruns=${delta(playbackBaseline, drainBaseline)} drainUnderruns=${delta(drainBaseline, drainEnd)}" +
+                " postDrainUnderruns=${delta(drainEnd, underruns)}"
+        } else ""
         report("$label type=${format.payloadType} audioType=${format.audioType} bufferedMs=$bufferedMs " +
-            "queuedMs=${queue.queuedMs} ${sequence.describe()} dropped=${droppedPackets.get()} underruns=$underruns" +
+            "queuedMs=${queue.queuedMs} ${sequence.describe()} dropped=${droppedPackets.get()} underruns=$underruns$phases" +
             decoder + clock)
         inputStallMaxNs = 0L
     }
@@ -1295,6 +1326,7 @@ private class AudioRenderer(
             if (!playbackStarted) {
                 prebufferBytes += count
                 if (prebufferBytes >= startThresholdBytes) {
+                    playbackBaseline = runCatching { track.underrunCount }.getOrNull()
                     track.play()
                     playbackStarted = true
                     Log.i(TAG, "audio playback started type=${format.payloadType}")

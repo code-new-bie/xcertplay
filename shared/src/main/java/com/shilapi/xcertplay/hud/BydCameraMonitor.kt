@@ -57,18 +57,24 @@ internal class BydPowerOffDetector(private val confirmMs: Long = CONFIRM_MS) {
 
     /** Feeds one reading; returns true once the switch-off is confirmed. */
     @Synchronized
-    fun update(reading: BydCameraReading, nowMs: Long): Boolean {
+    fun update(reading: BydCameraReading, nowMs: Long, report: (String) -> Unit = {}): Boolean {
         val level = reading.powerLevel?.takeIf { it in POWER_LEVEL_OFF..POWER_LEVEL_FAKE_OK } ?: return false
         if (level != POWER_LEVEL_OFF) {
+            if (!wasOn || offSinceMs != null) report("Power active level=$level gear=${reading.gear}")
             wasOn = true
             offSinceMs = null
             fired = false
             return false
         }
         if (!wasOn || fired) return false
-        val since = offSinceMs ?: nowMs.also { offSinceMs = it }
+        val since = offSinceMs ?: nowMs.also {
+            offSinceMs = it
+            report("Power OFF candidate gear=${reading.gear}")
+        }
+        if (nowMs > since) report("Power OFF elapsedMs=${nowMs - since} gear=${reading.gear} blocked=${reading.gear in DRIVING_GEARS}")
         if (nowMs - since < confirmMs || reading.gear in DRIVING_GEARS) return false
         fired = true
+        report("Power OFF confirmed elapsedMs=${nowMs - since} gear=${reading.gear}")
         return true
     }
 
@@ -133,6 +139,7 @@ internal class BydCameraState(private val holdMs: Long = HOLD_MS) {
 object BydCameraMonitor {
     private val state = BydCameraState()
     private val powerOff = BydPowerOffDetector()
+    @Volatile var powerLog: (String) -> Unit = {}
     private var stream: BydSdkStream? = null
 
     /** Where readings are logged; the current host screen sets it, so a recreated screen takes over. */
@@ -161,7 +168,7 @@ object BydCameraMonitor {
                 runCatching { log("BYD camera: shown=${reading.shown} ${reading.describe()}") }
                 runCatching { onChanged(reading.shown) }
             }
-            if (powerOff.update(reading, now)) {
+            if (powerOff.update(reading, now) { message -> runCatching { powerLog(message) } }) {
                 runCatching { log("BYD vehicle switched off: ${reading.describe()}") }
                 runCatching { onPowerOff() }
             }

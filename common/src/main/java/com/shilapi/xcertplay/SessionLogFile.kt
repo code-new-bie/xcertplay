@@ -12,7 +12,12 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-internal class SessionLogFile(val file: File) : Closeable {
+internal class SessionLogFile(val file: File, private val maxBytes: Int = 30 * 1024 * 1024) : Closeable {
+    init { require(maxBytes >= 2048) }
+    private var headBytes = 0L
+    private var rotations = 0
+    private val tailSizes = ArrayDeque<Int>()
+    private var tailBytes = 0L
     private val lock = Any()
     private val writerExecutor = ThreadPoolExecutor(
         1,
@@ -35,6 +40,10 @@ internal class SessionLogFile(val file: File) : Closeable {
             output?.close()
             output = file.outputStream().buffered()
             bytesWritten = 0L
+            headBytes = 0L
+            rotations = 0
+            tailSizes.clear()
+            tailBytes = 0L
             writeLine(header)
         }
     }
@@ -61,21 +70,71 @@ internal class SessionLogFile(val file: File) : Closeable {
 
     private fun writeLine(line: String) {
         var bytes = line.toByteArray(StandardCharsets.UTF_8)
-        if (bytes.size >= MAX_BYTES) {
-            var start = bytes.size - (MAX_BYTES - 1)
+        val budget = maxBytes - maxBytes / 3 - 256
+        if (bytes.size > budget) {
+            val marker = "LOG TRUNCATED originalBytes=${bytes.size} ".toByteArray()
+            var start = bytes.size - budget + marker.size
             while (start < bytes.size && bytes[start].toInt() and 0xc0 == 0x80) start++
-            bytes = bytes.copyOfRange(start, bytes.size)
+            bytes = marker + bytes.copyOfRange(start, bytes.size)
         }
-        if (bytesWritten + bytes.size + 1 > MAX_BYTES) {
-            output?.close()
-            output = file.outputStream().buffered()
-            bytesWritten = 0L
+        val size = bytes.size + 1
+        if (output == null) {
+            java.io.RandomAccessFile(file, "rw").use { it.setLength(bytesWritten) }
+            output = file.outputStreamForAppend()
         }
+        if (bytesWritten + size > maxBytes) compactTail(size)
         val activeOutput = output ?: return
         activeOutput.write(bytes)
         activeOutput.write('\n'.code)
         activeOutput.flush()
-        bytesWritten += bytes.size + 1
+        if (headBytes == bytesWritten && bytesWritten + size <= maxBytes / 3) {
+            headBytes += size
+        } else {
+            tailSizes.addLast(size)
+            tailBytes += size
+        }
+        bytesWritten += size
+    }
+
+    private fun File.outputStreamForAppend() = java.io.FileOutputStream(this, true).buffered()
+
+    // As in upstream 1.4.2, keep complete records at both ends. Never load the whole log into RAM.
+    private fun compactTail(incoming: Int) {
+        val target = maxOf(maxBytes / 6L, headBytes + tailBytes + incoming + 128 - maxBytes)
+        var dropped = 0L
+        var count = 0
+        while (dropped < target && count < tailSizes.size) dropped += tailSizes[count++]
+        val marker = "LOG RETENTION rotations=${rotations + 1} droppedRecords=$count droppedBytes=$dropped\n".toByteArray()
+        val temp = File.createTempFile("log-", ".rotate", file.absoluteFile.parentFile)
+        try {
+            output?.close()
+            output = null
+            file.inputStream().use { input ->
+                temp.outputStream().buffered().use { dest ->
+                    val buffer = ByteArray(64 * 1024)
+                    var remaining = headBytes
+                    while (remaining > 0) {
+                        val n = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                        if (n <= 0) throw IOException("Incomplete log header")
+                        dest.write(buffer, 0, n)
+                        remaining -= n
+                    }
+                    dest.write(marker)
+                    input.channel.position(bytesWritten - tailBytes + dropped)
+                    input.copyTo(dest, buffer.size)
+                }
+            }
+            if (temp.length() != headBytes + marker.size + tailBytes - dropped || !temp.renameTo(file)) {
+                throw IOException("Log rotation failed")
+            }
+            repeat(count) { tailSizes.removeFirst() }
+            tailBytes -= dropped
+            bytesWritten = headBytes + marker.size + tailBytes
+            rotations++
+            output = file.outputStreamForAppend()
+        } finally {
+            temp.delete()
+        }
     }
 
     override fun close() {
@@ -92,7 +151,6 @@ internal class SessionLogFile(val file: File) : Closeable {
     }
 
     private companion object {
-        const val MAX_BYTES = 10 * 1024 * 1024
         const val MAX_PENDING_LINES = 1024
     }
 }
