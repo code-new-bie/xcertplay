@@ -10,6 +10,7 @@ import androidx.annotation.RequiresApi
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -35,18 +36,23 @@ internal object LogExporter {
 
     fun export(context: Context, sessionLog: File?): Result {
         val names = fileNames(System.currentTimeMillis())
-        val files = buildList {
-            sessionLog?.takeIf { it.isFile }?.let { add(names.session to it.readBytes()) }
-            BootRestoreLog.file(context).takeIf { it.isFile }?.let { add(names.boot to it.readBytes()) }
-            add(names.logcat to readOwnLogcat())
+        // Stream the 30 MiB session directly; an open descriptor survives an atomic rotation.
+        fun stream(file: File): (OutputStream) -> Unit = { output ->
+            file.inputStream().use { it.copyTo(output) }
+        }
+        val files = buildList<Pair<String, (OutputStream) -> Unit>> {
+            sessionLog?.takeIf { it.isFile }?.let { add(names.session to stream(it)) }
+            BootRestoreLog.file(context).takeIf { it.isFile }?.let { add(names.boot to stream(it)) }
+            val logcat = readOwnLogcat()
+            add(names.logcat to { output: OutputStream -> output.write(logcat) })
         }
         val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            files.forEach { (name, bytes) -> writeToDownloads(context, name, bytes) }
+            files.forEach { (name, write) -> writeToDownloads(context, name, write) }
             "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER"
         } else {
             val directory = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, FOLDER)
             if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Cannot create $directory")
-            files.forEach { (name, bytes) -> File(directory, name).writeBytes(bytes) }
+            files.forEach { (name, write) -> File(directory, name).outputStream().use(write) }
             directory.absolutePath
         }
         return Result(location, files.size)
@@ -64,7 +70,7 @@ internal object LogExporter {
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun writeToDownloads(context: Context, name: String, bytes: ByteArray) {
+    private fun writeToDownloads(context: Context, name: String, write: (OutputStream) -> Unit) {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -75,7 +81,7 @@ internal object LogExporter {
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IOException("Cannot create $name in Downloads")
         try {
-            resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: throw IOException("Cannot open $name")
+            resolver.openOutputStream(uri)?.use(write) ?: throw IOException("Cannot open $name")
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
         } catch (error: Exception) {
             runCatching { resolver.delete(uri, null, null) }
